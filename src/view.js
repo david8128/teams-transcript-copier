@@ -129,6 +129,7 @@
         <button id="min" title="Collapse"><svg width="14" height="14" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.5 8H12.5"/></svg></button>
       </div>
       <div id="empty">
+        <div class="line"><kbd>${ALT_KEY}click</kbd><span>a chat to capture all history</span></div>
         <div class="line"><kbd>${MOD_KEY}</kbd><span>click a message to start</span></div>
         <div class="line"><kbd>⇧</kbd><span>click extends the range</span></div>
         <div class="line"><kbd>${ALT_KEY}C</kbd><span>copies the selection</span></div>
@@ -167,6 +168,7 @@
   let userCollapsed = false; // manual collapse wins over auto-expand until the selection empties
   let settingsOpen = false;
   let exporting = false;
+  let capturing = false;
   let prevCount = 0;
 
   function setExpanded(v) {
@@ -221,17 +223,20 @@
     if (active) {
       ui.num.textContent = String(count);
       ui.sub.textContent = `message${count === 1 ? '' : 's'}` + (runs.length > 1 ? ` · ${runs.length} ranges` : '');
-      ui.badge.textContent = complete ? '✓ Complete' : 'Possible gap';
-      ui.badge.className = 'badge ' + (complete ? 'ok' : 'warn');
+      ui.badge.textContent = capturing ? 'Capturing…' : complete ? '✓ Complete' : 'Possible gap';
+      ui.badge.className = 'badge ' + (!capturing && complete ? 'ok' : 'warn');
       renderRange(ids);
     }
-    ui.warn.classList.toggle('hidden', settingsOpen || !(active && !complete));
+    ui.warn.textContent = capturing
+      ? 'Loading older messages. Keep this Teams tab open until capture finishes.'
+      : 'Scroll through the conversation so every message gets captured, then copy.';
+    ui.warn.classList.toggle('hidden', settingsOpen || !(capturing || (active && !complete)));
     ui.footLeft.textContent = active
       ? `${MOD_KEY} select · ⇧ range · ${ALT_KEY}C copy`
       : `${state.store.size} captured`;
     ui.pillLabel.textContent = active ? String(count) : 'Transcript';
     ui.copy.disabled = ui.json.disabled = !active;
-    ui.export.disabled = !active || exporting;
+    ui.export.disabled = !active || exporting || capturing;
   }
 
   // ----- page-side highlights -----
@@ -375,6 +380,10 @@
     isExpanded: () => expanded,
     setExporting: (v) => {
       exporting = v;
+      render();
+    },
+    setCapturing: (v) => {
+      capturing = v;
       render();
     },
   };

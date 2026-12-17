@@ -1,6 +1,8 @@
 // Regression test: runs the manifest's content scripts in jsdom against real
 // Teams DOM fixtures. npm install once, then npm test
 const { JSDOM } = require('jsdom');
+const { createHash, webcrypto } = require('crypto');
+const { TextEncoder, TextDecoder } = require('util');
 const fs = require('fs');
 const path = require('path');
 
@@ -20,6 +22,9 @@ const loadWindow = (bodyHtml, { platform, seen = true } = {}) => {
   Object.defineProperty(dom.window.navigator, 'clipboard', {
     value: { writeText: async (t) => { dom.window.__copied = t; } },
   });
+  Object.defineProperty(dom.window, 'crypto', { value: webcrypto });
+  Object.defineProperty(dom.window, 'TextEncoder', { value: TextEncoder });
+  Object.defineProperty(dom.window, 'TextDecoder', { value: TextDecoder });
   if (seen) dom.window.localStorage.setItem('ttc-seen', 'true');
   for (const src of SOURCES) dom.window.eval(src);
   dom.window.__ttc.scan();
@@ -272,6 +277,149 @@ const FIXTURES = rileyMsg + jordanMsg + edgeMsg + attachMsg;
       JSON.stringify(ttc2.clampPos(5000, 5000, 300, 400, 1280, 800)) === '{"x":972,"y":392}',
   };
 
+  // ---- archive naming + Alt-click full-conversation selection ----
+  const archiveWin = loadWindow(
+    `<div role="treeitem" data-tid="chat-list-item">Project Alpha / Launch</div>${FIXTURES}`
+  );
+  const archiveTtc = archiveWin.__ttc;
+  const chatItem = archiveWin.document.querySelector('[data-tid="chat-list-item"]');
+  chatItem.dispatchEvent(
+    new archiveWin.MouseEvent('click', { altKey: true, bubbles: true, cancelable: true })
+  );
+  await new Promise((resolve) => setTimeout(resolve, 1700));
+
+  class MemoryDirectory {
+    constructor(name) {
+      this.name = name;
+      this.files = new Map();
+      this.directories = new Map();
+    }
+    async getDirectoryHandle(name, { create = false } = {}) {
+      if (!this.directories.has(name)) {
+        if (!create) throw new Error('not found');
+        this.directories.set(name, new MemoryDirectory(name));
+      }
+      return this.directories.get(name);
+    }
+    async getFileHandle(name, { create = false } = {}) {
+      if (!this.files.has(name) && !create) throw new Error('not found');
+      if (!this.files.has(name)) this.files.set(name, Buffer.alloc(0));
+      const directory = this;
+      return {
+        async getFile() {
+          const bytes = directory.files.get(name);
+          return {
+            arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+            text: async () => bytes.toString('utf8'),
+          };
+        },
+        async createWritable() {
+          return {
+            async write(data) {
+              directory.files.set(name, Buffer.from(typeof data === 'string' ? data : data));
+            },
+            async close() {},
+          };
+        },
+      };
+    }
+  }
+
+  const imageBytes = Buffer.from([1, 2, 3, 4]);
+  const imageHash = createHash('sha256').update(imageBytes).digest('hex');
+  let fetchCount = 0;
+  archiveWin.chrome = {
+    runtime: {
+      lastError: null,
+      sendMessage(_message, callback) {
+        fetchCount++;
+        callback({
+          mime: 'image/png',
+          bytes: imageBytes.length,
+          base64: imageBytes.toString('base64'),
+          sha256: imageHash,
+        });
+      },
+    },
+  };
+  const archiveRecords = [...archiveTtc.store.values()].map((record) => ({
+    ...record,
+    images: [...record.images],
+    attachments: [...record.attachments],
+  }));
+  archiveRecords[0].body += '\n\u0000IMG0\u0000';
+  archiveRecords[0].images.push({ url: 'https://example.test/image', alt: 'example' });
+  const memoryRoot = new MemoryDirectory('transcripts');
+  const conversation = { title: 'Project Alpha / Launch', key: 'teams-chat-123' };
+  const firstArchive = await archiveTtc.archive.exportToRoot(memoryRoot, archiveRecords, conversation);
+  const archiveDirectory = memoryRoot.directories.get(firstArchive.folder);
+  const firstFetchCount = fetchCount;
+  const secondArchive = await archiveTtc.archive.exportToRoot(memoryRoot, archiveRecords, conversation);
+  const manifest = JSON.parse(archiveDirectory.files.get('.sha256.json').toString('utf8'));
+  archiveDirectory.files.delete(manifest.images[0].filename);
+  const repairedArchive = await archiveTtc.archive.exportToRoot(memoryRoot, archiveRecords, conversation);
+
+  const pendingFetches = [];
+  let nextFetch;
+  archiveWin.chrome.runtime.sendMessage = (_message, callback) => {
+    pendingFetches.push(callback);
+    if (nextFetch) nextFetch();
+  };
+  const waitForFetch = (count) =>
+    pendingFetches.length >= count ? Promise.resolve() : new Promise((resolve) => { nextFetch = resolve; });
+  const progressRecords = [{
+    ...archiveRecords[0],
+    body: '\u0000IMG0\u0000\n\u0000IMG1\u0000',
+    images: [
+      { url: 'https://example.test/one', alt: 'one' },
+      { url: 'https://example.test/two', alt: 'two' },
+    ],
+  }];
+  const progressRoot = new MemoryDirectory('progress');
+  const progressExport = archiveTtc.archive.exportToRoot(progressRoot, progressRecords, conversation);
+  await waitForFetch(1);
+  const progressDir = [...progressRoot.directories.values()][0];
+  const initialTranscript = progressDir.files.get('transcript.md')?.toString('utf8') || '';
+  pendingFetches[0]({
+    mime: 'image/png',
+    bytes: imageBytes.length,
+    base64: imageBytes.toString('base64'),
+    sha256: imageHash,
+  });
+  await waitForFetch(2);
+  const partialTranscript = progressDir.files.get('transcript.md').toString('utf8');
+  pendingFetches[1](null);
+  const progressResult = await progressExport;
+  const finalTranscript = progressDir.files.get('transcript.md').toString('utf8');
+
+  const archiveChecks = {
+    'chat basenames are normalized for Windows folders':
+      archiveTtc.archive.normalizeBasename(' Project: Alpha / Launch. ') === 'Project- Alpha - Launch',
+    'archive folders use a stable UUID followed by two title keywords':
+      /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}--project-alpha$/.test(
+        firstArchive.folder
+      ),
+    'alt+click selects every loaded message when no virtual scroller is present':
+      JSON.parse(archiveTtc.json()).length === archiveTtc.store.size && archiveTtc.store.size === 4,
+    'first archive writes transcript, SHA-256 manifest, and content-addressed image':
+      archiveDirectory.files.has('transcript.md') &&
+      archiveDirectory.files.has('.sha256.json') &&
+      archiveDirectory.files.has(`img-${imageHash}.png`),
+    'matching SHA-256 archive skips transcript and image rewrites':
+      firstFetchCount === 1 && fetchCount === 2 && !secondArchive.transcriptChanged && secondArchive.repaired === 0,
+    'missing image is detected and repaired on rerun':
+      repairedArchive.repaired === 1 && archiveDirectory.files.has(manifest.images[0].filename),
+    'transcript exists with image URL fallbacks before downloads finish':
+      initialTranscript.includes('[image: https://example.test/one]') &&
+      initialTranscript.includes('[image: https://example.test/two]'),
+    'transcript links each saved image while remaining downloads are pending':
+      partialTranscript.includes(`![one](img-${imageHash}.png)`) &&
+      progressDir.files.has(`img-${imageHash}.png`) &&
+      partialTranscript.includes('[image: https://example.test/two]'),
+    'failed image leaves a usable transcript with its URL fallback':
+      progressResult.failed === 1 && finalTranscript === partialTranscript,
+  };
+
   let failed = 0;
   const report = (checkSet, label) => {
     for (const [name, ok] of Object.entries(checkSet)) {
@@ -286,11 +434,12 @@ const FIXTURES = rileyMsg + jordanMsg + edgeMsg + attachMsg;
   report(gestureChecks, 'gestures');
   report(uxChecks, 'ux');
   report(dragChecks, 'drag');
+  report(archiveChecks, 'archive');
   if (failed) {
     console.log('\n--- pane markdown for debugging ---\n' + md2);
     process.exit(1);
   }
-  const total = [quoteChecks, paneChecks, selectionChecks, imageChecks, gestureChecks, uxChecks, dragChecks]
+  const total = [quoteChecks, paneChecks, selectionChecks, imageChecks, gestureChecks, uxChecks, dragChecks, archiveChecks]
     .reduce((n, c) => n + Object.keys(c).length, 0);
   console.log(`\nall ${total} checks passed (v${ttc.version})`);
   process.exit(0);

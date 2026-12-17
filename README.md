@@ -1,6 +1,6 @@
 # Teams Transcript Copier
 
-Chrome extension for Microsoft Teams **web** (teams.microsoft.com). Select messages like files in a file manager (Cmd/Ctrl-click, Shift-click), then copy or export them as a clean, AI-ready transcript with timestamps, authors, quoted replies, links, emojis, and images.
+Chrome extension for Microsoft Teams **web** (teams.microsoft.com). Select messages like files in a file manager, or Alt-click a chat/channel to capture its complete history, then copy or export a clean, AI-ready transcript with timestamps, authors, quoted replies, links, emojis, and images.
 
 Works only in the browser. The Teams desktop app is Electron and unreachable by Chrome extensions.
 
@@ -15,6 +15,7 @@ Works only in the browser. The Teams desktop app is Electron and unreachable by 
 
 Standard file-manager selection, applied to messages:
 
+- **Alt-click a chat, channel, group, or individual conversation**: open it, scroll through its complete history automatically, and select every captured message and image.
 - **Cmd-click** (Mac) / **Ctrl-click** (Windows): toggle a single message in or out of the selection. The clicked message becomes the *anchor*.
 - **Shift-click**: select the range from the anchor to the clicked message. Shift-clicking again re-extends from the same anchor, replacing the previous extension. While Shift is held, hovering previews the range a click would select.
 - **Cmd/Ctrl+Shift-click**: add a second range to the existing selection.
@@ -26,7 +27,9 @@ The panel stays out of the way: it rests as a small pill, expands automatically 
 
 Workflow: open a chat (the **⧉ Transcript** panel appears bottom-right), select your messages, **scroll through any long range** so every message passes through the viewport (Teams unmounts off-screen messages; the extension captures them as they appear), then hit **Copy** (markdown), **JSON**, or **Export**. The ↺ header icon resets the capture.
 
-**Export** saves a bundle to `Downloads/teams-transcript-<date>-<time>/`: `transcript.md` plus each image as `img-N.<ext>` (extension from the real content-type), referenced in place with markdown image syntax (`![image](img-1.jpg)`) so the transcript renders its images in any markdown viewer and AI tools load them as images. This is the format to feed an AI that should *see* the images: point it at the folder. Failed image downloads degrade to their URL placeholder, so the transcript is never broken.
+On the first **Export**, choose `C:\Users\dfonsecatorres\1Ab\raw\transcripts\` in the browser folder picker. The extension remembers that grant and creates one stable `<uuid>--<keyword-one>-<keyword-two>` folder per conversation. Each folder contains `transcript.md`, content-addressed images, and `.sha256.json`.
+
+The transcript is written before image downloads finish and updated as each image is saved. Later exports verify the recorded SHA-256 hashes and download only missing or changed images. Failed or pending image downloads use their URL placeholder.
 
 The status dot is green when every selected range is provably complete, amber when a selected range may have an uncaptured hole (scroll back through it). Deliberately skipped messages are not warnings; they become `[...]` markers in the transcript. **Reset** clears everything; switching chats resets automatically.
 
@@ -53,7 +56,7 @@ Yes, depends on the fulfilment-date design sign-off.
 
 ## How it works (for maintenance)
 
-- **Virtualization**: Teams only mounts a window of messages. A `MutationObserver` drains every paint into a `Map` keyed by message id; copy reads the map, never the DOM.
+- **Virtualization**: Teams only mounts a window of messages. A `MutationObserver` drains every paint into a `Map` keyed by message id; Alt-click walks the message scroller upward with overlap so every mounted window is captured.
 - **Completeness**: each scan records which ids were adjacent in the same paint. A range is "complete" only when its sorted ids form an unbroken chain of those confirmed edges. That is what drives the green/amber dot.
 - **Selectors**: everything DOM-specific lives in `src/config.js`. When a Teams redesign breaks capture (panel stuck at 0, missing authors), fix candidates there. Prefer `data-tid` attributes and Fluent slot classes (`fui-ChatMessage__body`) over hashed class names. Message ids are found generically (any 13-digit epoch in nearby attributes), so id extraction usually survives redesigns.
 
@@ -70,7 +73,7 @@ Yes, depends on the fulfilment-date design sign-off.
 
 ## Known limitations
 
-- Built for the chat pane. Channel posts/replies share most of the DOM structure but are untested.
+- Teams changes its navigation and message-pane DOM periodically; chat/channel selectors may need maintenance after a redesign.
 - System messages ("X joined the chat") are skipped.
 - Attachments become `[attachment: name](sharepoint-url)` links; file contents are not downloaded.
 - If your tenant ever grants Microsoft Graph `Chat.Read`, `GET /chats/{id}/messages` beats DOM scraping outright and this extension becomes obsolete.
